@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <title>Word Chase</title>
+  <meta name="description" content="Word Chase – a cute 3D multiplayer tag game where you collect words that fit the category!" />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🐰</text></svg>" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/css/style.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/vendor/three/build/three.module.js",
+        "three/addons/": "/vendor/three/addons/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <canvas id="scene"></canvas>
+
+  <!-- ============ MAIN MENU ============ -->
+  <section id="menu" class="screen">
+    <header class="logo">
+      <h1><span class="w">Word</span> <span class="c">Chase</span></h1>
+      <p>Tag, dash and hide around the neighbourhood – grab the words that fit the category!</p>
+    </header>
+    <div class="menu-grid">
+      <div class="card profile">
+        <h2>1. Make your character</h2>
+        <div class="profile-row">
+          <canvas id="preview" width="220" height="220"></canvas>
+          <div class="profile-fields">
+            <label>Your name
+              <input id="playerName" maxlength="16" placeholder="e.g. Sam" autocomplete="off" />
+            </label>
+            <div class="field-label">Colour</div>
+            <div id="colorPicker" class="swatches"></div>
+            <div class="field-label">Character</div>
+            <div id="avatarPicker" class="avatars"></div>
+          </div>
+        </div>
+      </div>
+      <div class="card games">
+        <h2>2. Join a game <span id="conn" class="pill off">connecting…</span></h2>
+        <ul id="gameList" class="game-list"></ul>
+        <div class="create-row">
+          <input id="gameName" maxlength="28" placeholder="New game name (optional)" autocomplete="off" />
+          <button id="createBtn" class="btn primary">＋ Host a game</button>
+        </div>
+      </div>
+    </div>
+    <details class="card howto">
+      <summary>How to play</summary>
+      <div class="howto-grid">
+        <div><b>🎯 Collect words</b><p>Each round has a category like <i>Action Verbs</i> or <i>Sports</i>. Run into words that fit it for points. Watch out for distractors – they cost points!</p></div>
+        <div><b>🏃 Tag!</b><p>One player is the <b>tagger</b> (red hat) and runs faster. Runners lose points when tagged and respawn elsewhere. The tagger switches every round.</p></div>
+        <div><b>🏠 Hide</b><p>Runners can duck into houses to hide from the tagger – but every few seconds the tagger gets a <b>reveal pulse</b> with arrows pointing to every runner.</p></div>
+        <div><b>⚡🛡️✨ Power-ups</b><p>Speed boost, shield (blocks one tag) and blink (teleport forward). Runners can also <b>dash</b>.</p></div>
+        <div><b>⌨️ Keyboard</b><p><kbd>WASD</kbd>/<kbd>Arrows</kbd> move · <kbd>Shift</kbd>/<kbd>Space</kbd> dash · <kbd>F</kbd> blink (teleport)</p></div>
+        <div><b>🎥 Camera</b><p>Drag with the mouse (left or right button) to look around · scroll to zoom · <kbd>Q</kbd>/<kbd>E</kbd> rotate · <kbd>Z</kbd>/<kbd>X</kbd> zoom · <kbd>T</kbd>/<kbd>G</kbd> tilt · <kbd>C</kbd> change view · <kbd>V</kbd> camera behind you. Or use the 🎥 buttons on screen.</p></div>
+        <div><b>📱 Tablets</b><p>Joystick to move, drag the right side of the screen to look around, pinch to zoom, and tap the dash / blink buttons.</p></div>
+      </div>
+    </details>
+  </section>
+
+  <!-- ============ WAITING ROOM ============ -->
+  <section id="waiting" class="screen hidden">
+    <div class="waiting-wrap">
+      <div class="card room">
+        <div class="room-head">
+          <div>
+            <h2 id="roomName">Game</h2>
+            <div class="room-code">Game code <b id="roomCode">----</b></div>
+          </div>
+          <button id="leaveBtn" class="btn ghost">Leave</button>
+        </div>
+        <h3>Players <span id="playerCount"></span></h3>
+        <ul id="playerList" class="player-list"></ul>
+        <p id="waitMsg" class="muted"></p>
+        <button id="startBtn" class="btn primary big">Start game ▶</button>
+      </div>
+      <div class="card settings">
+        <h2>Game settings <span id="settingsWho" class="pill"></span></h2>
+        <form id="settingsForm" autocomplete="off"></form>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ HUD ============ -->
+  <section id="hud" class="hidden">
+    <div class="hud-top">
+      <div class="hud-round" id="hudRound">Round 1/2</div>
+      <div class="hud-cat">
+        <div class="hud-cat-label">Collect words about</div>
+        <div class="hud-cat-name" id="hudCat">Sports</div>
+      </div>
+      <div class="hud-timer" id="hudTimer">2:00</div>
+    </div>
+    <div class="hud-role" id="hudRole"></div>
+    <ol class="scoreboard" id="scoreboard"></ol>
+    <div class="minimap-wrap"><canvas id="minimap" width="180" height="180"></canvas></div>
+    <div class="hud-pulse" id="hudPulse"></div>
+    <div class="abilities">
+      <div class="ability" id="abDash"><div class="ab-icon">💨</div><div class="ab-key">Shift</div><div class="ab-cd"></div></div>
+      <div class="ability" id="abBlink"><div class="ab-icon">✨</div><div class="ab-key">F</div><div class="ab-count">0</div></div>
+      <div class="effects" id="effects"></div>
+    </div>
+    <div class="feed" id="feed"></div>
+    <div class="banner hidden" id="banner"></div>
+    <div class="countdown hidden" id="countdown"></div>
+    <div class="cam-ctrl" id="camCtrl">
+      <button class="icon-btn" id="camLeft" data-repeat="1" title="Rotate camera left (Q)">⟲</button>
+      <button class="icon-btn" id="camRight" data-repeat="1" title="Rotate camera right (E)">⟳</button>
+      <button class="icon-btn" id="camIn" data-repeat="1" title="Zoom in (Z / scroll)">＋</button>
+      <button class="icon-btn" id="camOut" data-repeat="1" title="Zoom out (X / scroll)">－</button>
+      <button class="icon-btn" id="camUp" data-repeat="1" title="Tilt camera up (T)">⤒</button>
+      <button class="icon-btn" id="camDown" data-repeat="1" title="Tilt camera down (G)">⤓</button>
+      <button class="icon-btn" id="camView" title="Change view (C)">👁️</button>
+      <button class="icon-btn" id="camReset" title="Camera behind me (V)">🎯</button>
+    </div>
+    <div class="keys-hint" id="keysHint"><b>WASD</b> move · <b>Shift</b> dash · <b>F</b> blink · <b>drag mouse</b> / <b>Q E</b> turn camera · <b>scroll</b> / <b>Z X</b> zoom · <b>C</b> view · <b>H</b> hide help</div>
+    <div class="hud-btns">
+      <button id="muteBtn" class="icon-btn" title="Sound on/off">🔊</button>
+      <button id="gfxBtn" class="icon-btn" title="Toggle tilt-shift blur effect (faster when off)">🌫️</button>
+      <button id="quitBtn" class="icon-btn" title="Leave game">🚪</button>
+    </div>
+    <div id="touch" class="touch hidden">
+      <div id="stick" class="stick"><div class="knob"></div></div>
+      <button id="tDash" class="tbtn dash">💨<small>dash</small></button>
+      <button id="tBlink" class="tbtn blink">✨<small>blink</small></button>
+    </div>
+    <div class="pulse-flash" id="pulseFlash"></div>
+  </section>
+
+  <!-- ============ ROUND END / GAME OVER ============ -->
+  <section id="roundEnd" class="overlay hidden">
+    <div class="card results">
+      <h2 id="reTitle">Round over!</h2>
+      <p id="reSub" class="muted"></p>
+      <div id="reTable"></div>
+      <p id="reNext" class="next"></p>
+    </div>
+  </section>
+  <section id="gameOver" class="overlay hidden">
+    <div class="card results">
+      <h2>🏆 Final scores</h2>
+      <div id="podium" class="podium"></div>
+      <div id="goTable"></div>
+      <div class="go-btns">
+        <button id="goLobbyBtn" class="btn primary">Back to waiting room</button>
+        <button id="goLeaveBtn" class="btn ghost">Leave game</button>
+      </div>
+      <p id="goNote" class="muted"></p>
+    </div>
+  </section>
+
+  <div id="toasts"></div>
+  <div id="loading" class="loading">Loading Word Chase…</div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script type="module" src="/js/main.js"></script>
+</body>
+</html>
