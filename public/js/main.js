@@ -9,12 +9,15 @@ import { VerticalTiltShiftShader } from 'three/addons/shaders/VerticalTiltShiftS
 import {
   generateMap, resolveCollision, houseAt, groundHeight, isFree, randomFreePoint, PLAYER_R,
 } from '/shared/map.js';
-import { COLORS, AVATARS, PHYS } from '/shared/settings.js';
-import { buildWorld, updateHouseFading } from './world.js';
-import { Character } from './characters.js';
+import { COLORS, AVATARS, PHYS, ability, recommendedSettings } from '/shared/settings.js';
+import { buildWorld, updateHouseFading, setWorldQuality } from './world.js';
+import { Character, setFurDetail } from './characters.js';
+import { uTime, uBump, setTextureDetail } from './textures.js';
+import { Quality } from './quality.js';
 import { WordItem, PowerupItem, POWERUP_INFO } from './items.js';
 import { Effects } from './effects.js';
 import { Input } from './input.js';
+import { CategoryPanel, savedCategories } from './categories.js';
 import { Minimap } from './minimap.js';
 import { sfx } from './audio.js';
 import {
@@ -25,11 +28,12 @@ import {
 // ====================================================================== renderer & scene
 const canvas = $('#scene');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(devicePixelRatio, 1.75));
 renderer.setSize(innerWidth, innerHeight);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFShadowMap;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.NeutralToneMapping;
+renderer.toneMappingExposure = 1.05;
 
 const SKY = 0xbfe6ff;
 const scene = new THREE.Scene();
@@ -38,7 +42,44 @@ scene.fog = new THREE.Fog(SKY, 75, 175);
 const camera = new THREE.PerspectiveCamera(48, innerWidth / innerHeight, 0.5, 450);
 camera.position.set(0, 30, 40);
 
-const hemi = new THREE.HemisphereLight(0xeaf6ff, 0x86c76a, 1.35);
+// sky dome: gradient, sun glow and a few drifting clouds
+const skyMat = new THREE.ShaderMaterial({
+  side: THREE.BackSide, depthWrite: false, fog: false, uniforms: { uTime, uGround: { value: new THREE.Color(SKY) } },
+  vertexShader: 'varying vec3 vD; void main() { vD = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+  fragmentShader: `varying vec3 vD; uniform float uTime; uniform vec3 uGround;
+    float h(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+    float n(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f); return mix(mix(h(i), h(i + vec2(1, 0)), f.x), mix(h(i + vec2(0, 1)), h(i + vec2(1, 1)), f.x), f.y); }
+    void main() {
+      vec3 d = normalize(vD);
+      vec3 c = mix(vec3(0.521, 0.791, 1.0), vec3(0.10, 0.36, 0.82), pow(max(d.y - 0.02, 0.0), 0.7));
+      c += vec3(1.0, 0.75, 0.42) * (0.5 * pow(max(dot(d, normalize(vec3(28.0, 48.0, 18.0))), 0.0), 48.0));
+      if (d.y > 0.03) {
+        vec2 p = d.xz / (d.y + 0.12) * 1.5 + uTime * 0.012;
+        float f = n(p) * 0.55 + n(p * 2.1) * 0.28 + n(p * 4.3) * 0.17;
+        c = mix(c, vec3(1.0), smoothstep(0.52, 0.78, f) * smoothstep(0.03, 0.22, d.y) * 0.92);
+      }
+      c = mix(uGround, c, smoothstep(-0.02, 0.02, d.y));
+      gl_FragColor = vec4(c, 1.0);
+      #include <colorspace_fragment>
+    }`,
+});
+const sky = new THREE.Mesh(new THREE.SphereGeometry(380, 24, 16), skyMat);
+sky.renderOrder = 1; // after the town, so hidden sky costs nothing
+sky.frustumCulled = false;
+scene.add(sky);
+// reflections for windows, cars, water and eyes come from that same sky
+const envMap = (() => {
+  const s2 = new THREE.Scene();
+  const m = skyMat.clone();
+  m.uniforms.uGround.value = new THREE.Color(0x8fa57c);
+  s2.add(new THREE.Mesh(new THREE.SphereGeometry(50, 24, 16), m));
+  const pm = new THREE.PMREMGenerator(renderer);
+  const t = pm.fromScene(s2, 0, 0.1, 100).texture;
+  pm.dispose();
+  return t;
+})();
+
+const hemi = new THREE.HemisphereLight(0xf2f6ff, 0xb9bd9c, 1.35);
 scene.add(hemi);
 const sun = new THREE.DirectionalLight(0xfff0d8, 2.3);
 sun.castShadow = true;
@@ -57,9 +98,34 @@ composer.addPass(hBlur);
 composer.addPass(vBlur);
 composer.addPass(new OutputPass());
 const isTouch = matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window;
-let tiltShift = !isTouch;
-if (isTouch) { document.body.classList.add('touch'); sun.shadow.mapSize.set(1024, 1024); }
-try { const v = localStorage.getItem('wc-tilt'); if (v !== null) tiltShift = v === '1'; } catch { /* ignore */ }
+if (isTouch) document.body.classList.add('touch');
+let blurPref = null; // null = decided by the quality level
+try { const v = localStorage.getItem('wc-tilt'); if (v !== null) blurPref = v === '1'; } catch { /* ignore */ }
+let tiltShift = false;
+let shadowEvery = 1; // redraw shadows every n frames
+let frameNo = 0;
+
+function applyQuality(q) {
+  const ratio = Math.min(devicePixelRatio, q.pixels) * q.scale;
+  renderer.setPixelRatio(ratio);
+  composer.setPixelRatio(ratio);
+  for (const rt of [composer.renderTarget1, composer.renderTarget2]) if (rt.samples !== q.samples) { rt.samples = q.samples; rt.dispose(); }
+  if (sun.shadow.mapSize.x !== q.shadow) {
+    sun.shadow.mapSize.set(q.shadow, q.shadow);
+    if (sun.shadow.map) { sun.shadow.map.dispose(); sun.shadow.map = null; }
+  }
+  shadowEvery = q.shadowEvery || 1;
+  renderer.shadowMap.autoUpdate = shadowEvery === 1;
+  uBump.value = q.bump;
+  setTextureDetail(q.bump ? 4 : 1);
+  scene.environment = q.env ? envMap : null;
+  scene.environmentIntensity = q.env;
+  hemi.intensity = q.env ? 1.0 : 1.5;
+  setFurDetail(q.fur);
+  if (S.world) setWorldQuality(S.world, q);
+  tiltShift = blurPref ?? q.blur;
+}
+const quality = new Quality(isTouch, applyQuality);
 
 function onResize() {
   renderer.setSize(innerWidth, innerHeight);
@@ -97,6 +163,7 @@ const S = {
   npcs: [],
   roundEndData: null,
 };
+applyQuality(quality.current());
 
 function loadProfile() {
   let p = {};
@@ -115,7 +182,7 @@ function saveProfile() {
 function disposeObject(obj) {
   obj.traverse((o) => {
     if (o.geometry) o.geometry.dispose();
-    if (o.material) (Array.isArray(o.material) ? o.material : [o.material]).forEach((m) => { if (m.map) m.map.dispose(); m.dispose(); });
+    if (o.material) (Array.isArray(o.material) ? o.material : [o.material]).forEach((m) => { if (m.map && !m.map.userData.shared) m.map.dispose(); m.dispose(); });
   });
 }
 
@@ -125,6 +192,7 @@ function setMap(size, seed) {
   if (S.world) { S.world.root.removeFromParent(); disposeObject(S.world.root); }
   S.map = generateMap(size, seed);
   S.world = buildWorld(S.map);
+  setWorldQuality(S.world, quality.current());
   scene.add(S.world.root);
   S.mapKey = key;
   minimap.setMap(S.map);
@@ -183,7 +251,8 @@ const preview = (() => {
   r.outputColorSpace = THREE.SRGBColorSpace;
   const sc = new THREE.Scene();
   sc.add(new THREE.HemisphereLight(0xffffff, 0x9ad08a, 1.6));
-  const dl = new THREE.DirectionalLight(0xffffff, 1.8);
+  sc.environment = null;
+  const dl = new THREE.DirectionalLight(0xffffff, 2.2);
   dl.position.set(2, 4, 3);
   sc.add(dl);
   const cam = new THREE.PerspectiveCamera(32, 1, 0.1, 50);
@@ -200,6 +269,7 @@ const preview = (() => {
       if (!ch || S.screen !== 'menu') return;
       ch.group.rotation.y = Math.sin(t * 0.8) * 0.6;
       ch.animate(dt, 0, t);
+      ch.coat?.setShells(18);
       r.render(sc, cam);
     },
   };
@@ -234,21 +304,27 @@ function initMenu() {
   $('#createBtn').onclick = () => {
     if (!checkName()) return;
     sfx.unlock();
-    socket.emit('createGame', { playerName: S.profile.name, color: S.profile.color, avatar: S.profile.avatar, gameName: $('#gameName').value.trim() }, (res) => {
+    socket.emit('createGame', { playerName: S.profile.name, color: S.profile.color, avatar: S.profile.avatar, gameName: $('#gameName').value.trim(), settings: { customCategories: savedCategories() } }, (res) => {
       if (!res.ok) return toast(res.error, true);
       S.myId = res.you;
     });
   };
   $('#leaveBtn').onclick = () => leaveGame();
-  $('#startBtn').onclick = () => socket.emit('startGame', (res) => { if (!res.ok) toast(res.error, true); });
+  // flush any edit made a moment ago so the game starts with exactly what is on screen
+  $('#startBtn').onclick = () => sendSettings(() => socket.emit('startGame', (res) => { if (!res.ok) toast(res.error, true); }));
   $('#goLobbyBtn').onclick = () => socket.emit('backToLobby', () => {});
   $('#goLeaveBtn').onclick = () => leaveGame();
   $('#quitBtn').onclick = () => { if (confirm('Leave this game?')) leaveGame(); };
   const mute = $('#muteBtn');
   mute.textContent = sfx.isMuted() ? '🔇' : '🔊';
   mute.onclick = () => { mute.textContent = sfx.toggleMute() ? '🔇' : '🔊'; };
+  $('#qualityBtn').onclick = () => {
+    const m = quality.cycle();
+    toast(`Graphics: ${m === 'auto' ? 'auto (adjusts to your device)' : m}`);
+    $('#qualityBtn').blur();
+  };
   $('#gfxBtn').onclick = () => {
-    tiltShift = !tiltShift;
+    tiltShift = blurPref = !tiltShift;
     try { localStorage.setItem('wc-tilt', tiltShift ? '1' : '0'); } catch { /* ignore */ }
     toast(`Tilt-shift blur ${tiltShift ? 'on' : 'off'}`);
     $('#gfxBtn').blur();
@@ -281,12 +357,37 @@ function leaveGame() {
 }
 
 let settingsTimer = null;
+let catPanel = null;
 function initSettingsForm() {
-  buildSettingsForm($('#settingsForm'), S.categories, (settings) => {
-    if (!S.game || S.game.hostId !== S.myId) return;
-    clearTimeout(settingsTimer);
-    settingsTimer = setTimeout(() => socket.emit('updateSettings', settings, (res) => { if (res && !res.ok) toast(res.error, true); }), 200);
+  buildSettingsForm($('#settingsForm'), () => queueSettings());
+  catPanel = new CategoryPanel(S.categories, () => queueSettings());
+  $('#recBtn').onclick = () => {
+    if (!S.game) return;
+    const rec = recommendedSettings(Math.max(2, S.game.players.length));
+    fillSettingsForm($('#settingsForm'), { ...S.game.settings, ...rec }, false);
+    $('#recBtn').blur();
+    sendSettings();
+    toast('⭐ Recommended settings applied');
+  };
+}
+function sendSettings(done) {
+  clearTimeout(settingsTimer);
+  settingsTimer = null;
+  if (!S.game || S.game.hostId !== S.myId) return done && done();
+  socket.emit('updateSettings', { ...readSettingsForm($('#settingsForm')), ...catPanel.value() }, (res) => {
+    if (res && !res.ok) toast(res.error, true);
+    if (done) done();
   });
+}
+function queueSettings() {
+  if (!S.game || S.game.hostId !== S.myId) return;
+  clearTimeout(settingsTimer);
+  settingsTimer = setTimeout(() => sendSettings(), 250);
+}
+function showSettings(g) {
+  const readonly = g.hostId !== S.myId;
+  if (settingsTimer === null || readonly) fillSettingsForm($('#settingsForm'), g.settings, readonly);
+  catPanel.load(g.settings, readonly, g.id);
 }
 
 function setScreen(name) {
@@ -336,7 +437,7 @@ socket.on('gameState', (g) => {
   if (g.phase === 'lobby') {
     if (S.screen !== 'waiting') setScreen('waiting');
     renderWaiting(g, S.myId);
-    fillSettingsForm($('#settingsForm'), g.settings, g.hostId !== S.myId);
+    showSettings(g);
   } else if (S.screen === 'game') {
     $('#goLobbyBtn').classList.toggle('hidden', g.hostId !== S.myId);
   }
@@ -347,7 +448,7 @@ socket.on('backToLobby', () => {
   setScreen('waiting');
   if (S.game) {
     renderWaiting(S.game, S.myId);
-    fillSettingsForm($('#settingsForm'), S.game.settings, S.game.hostId !== S.myId);
+    showSettings(S.game);
   }
 });
 
@@ -383,7 +484,7 @@ socket.on('t', (d) => {
   S.round.endsAt = now + d.e;
   S.round.pulseAt = d.pi >= 0 ? now + d.pi : 0;
   S.round.taggerFreeAt = now + d.tf;
-  for (const [id, x, z, ry, flags, house, blink, dashCd, speedLeft, shieldLeft] of d.p) {
+  for (const [id, x, z, ry, flags, house, blink, dashCd, speedLeft, shieldLeft, hideLeft] of d.p) {
     const p = S.players.get(id);
     if (!p) continue;
     p.flags = flags;
@@ -392,6 +493,7 @@ socket.on('t', (d) => {
     p.dashCd = dashCd;
     p.speedLeft = speedLeft;
     p.shieldLeft = shieldLeft;
+    p.hideLeft = hideLeft;
     p.char.setFlags(flags);
     if (id !== S.myId) {
       p.tx = x; p.tz = z; p.try = ry; p.moving = !!(flags & 1);
@@ -434,7 +536,7 @@ socket.on('wordTaken', (d) => {
   const p = S.players.get(d.by);
   if (d.by === S.myId) {
     const pos = screenPos(S.me.x, S.me.y + 2.4, S.me.z);
-    popup(`${d.pts >= 0 ? '+' : ''}${d.pts} ${d.text} ${d.correct ? '✓' : '✗'}`, pos.x, pos.y, d.correct);
+    popup(`${d.pts >= 0 ? '+' : ''}${d.pts} ${d.text} ${d.correct ? '✓' : '✗'}${d.bonus ? ' 🔥 3 in a row!' : ''}`, pos.x, pos.y, d.correct);
     if (d.correct) sfx.correct(); else sfx.wrong();
     effects.burst(S.me.x, S.me.y + 1.5, S.me.z, d.correct ? 0x2bd47e : 0xff5d6c, d.correct ? 16 : 10);
   } else if (p) {
@@ -608,7 +710,7 @@ function startRound(snap) {
   const tagger = S.players.get(snap.taggerId);
   if (snap.phase === 'countdown') {
     if (isTagger()) {
-      banner(`<span class="big">🎯 You're the TAGGER!</span>Catch runners (+${snap.rules.ptsTag}) and grab ${esc(snap.category.name)} words.<br>A reveal pulse shows you every runner every ${snap.rules.pulseInterval}s.`, 'tagger', 3400);
+      banner(`<span class="big">🎯 You're the TAGGER!</span>Catch runners (+${snap.rules.ptsTag}) and grab ${esc(snap.category.name)} words.<br><b>${isTouch ? 'Tap 🐾' : 'Shift'}</b> to pounce when you're close. A pulse shows you every runner every ${snap.rules.pulseInterval}s.`, 'tagger', 3400);
     } else {
       banner(`<span class="big">🏃 Run from ${esc(tagger ? tagger.name : 'the tagger')}!</span>Collect words about <b>${esc(snap.category.emoji)} ${esc(snap.category.name)}</b> · <i>${esc(snap.category.hint || '')}</i><br>Hide in houses – but watch out for reveal pulses!`, '', 3400);
     }
@@ -618,8 +720,9 @@ function startRound(snap) {
     clearTimeout(S.hintTimer);
     S.hintTimer = setTimeout(() => $('#keysHint').classList.add('hidden'), 30000);
   }
-  $('#abDash').classList.toggle('off', isTagger());
-  $('#tDash').classList.toggle('hidden', isTagger());
+  $('#abDash .ab-icon').textContent = isTagger() ? '🐾' : '💨';
+  $('#abDash').title = isTagger() ? 'Pounce' : 'Dash';
+  $('#tDash').innerHTML = isTagger() ? '🐾<small>pounce</small>' : '💨<small>dash</small>';
 }
 
 function isTagger() { return S.round && S.round.taggerId === S.myId; }
@@ -637,14 +740,15 @@ function screenPos(x, y, z) {
 // ====================================================================== local player control
 input.onDash = () => {
   const me = S.me;
-  if (!me || S.phase !== 'playing' || isTagger()) return;
+  if (!me || S.phase !== 'playing' || isFrozen()) return;
   const now = performance.now();
   if (now < me.dashReadyAt) return;
-  me.dashUntil = now + PHYS.dashTime * 1000;
-  me.dashReadyAt = now + S.round.rules.dashCooldown * 1000;
+  const a = ability(S.round.rules, isTagger());
+  me.dashUntil = now + a.time * 1000;
+  me.dashReadyAt = now + a.cooldown * 1000;
   socket.emit('dash');
   sfx.dash();
-  effects.wave(me.x, me.z, 0xffffff, 3, 0.4);
+  effects.wave(me.x, me.z, isTagger() ? 0xff3b4f : 0xffffff, 3, 0.4);
 };
 
 input.onBlink = () => {
@@ -653,7 +757,7 @@ input.onBlink = () => {
   if (!me || !p || S.phase !== 'playing' || isFrozen()) return;
   if (!p.blink) { toast('No blink charges – find a ✨ power-up!'); return; }
   const dx = Math.sin(me.ry), dz = Math.cos(me.ry);
-  for (let d = PHYS.blinkDist; d >= 1; d -= 0.5) {
+  for (let d = ability(S.round.rules, isTagger()).blink; d >= 1; d -= 0.5) {
     const x = me.x + dx * d, z = me.z + dz * d;
     if (Math.abs(x) < S.map.half - 1 && Math.abs(z) < S.map.half - 1 && isFree(S.map, x, z, 0.5)) {
       effects.burst(me.x, me.y + 1, me.z, 0xb07cff, 16, 4);
@@ -681,11 +785,12 @@ function updateLocal(dt) {
   const mv = input.moveVector();
   let speed = PHYS.baseSpeed;
   if (isTagger()) speed *= 1 + S.round.rules.taggerSpeed / 100;
-  if (rec.flags & 8) speed *= PHYS.speedMult;
+  const abil = ability(S.round.rules, isTagger());
+  if (rec.flags & 8) speed *= abil.boost;
   const dashing = now < me.dashUntil;
   let dirX = mv.x, dirZ = mv.z, mag = mv.mag;
   if (dashing) {
-    speed *= PHYS.dashMult;
+    speed *= abil.mult;
     if (mag < 0.1) { dirX = Math.sin(me.ry); dirZ = Math.cos(me.ry); mag = 1; }
   }
   if (frozen) mag = 0;
@@ -725,7 +830,6 @@ function sendMove(force = false, moving = false) {
 
 function updateRemote(dt, t) {
   const myHouse = S.me ? houseAt(S.map, S.me.x, S.me.z) : -1;
-  const hiding = S.round && S.round.rules.houseHiding;
   for (const p of S.players.values()) {
     if (p.id === S.myId) continue;
     const k = Math.min(1, dt * 12);
@@ -738,8 +842,8 @@ function updateRemote(dt, t) {
     p.char.group.position.set(p.x, p.y, p.z);
     p.char.group.rotation.y = p.ry;
     p.char.animate(dt, p.moving ? Math.min(1.3, sp / PHYS.baseSpeed) : 0, t);
-    // runners inside houses are hidden from the tagger (unless the tagger is in the same house)
-    const hidden = hiding && isTagger() && p.house >= 0 && p.house !== myHouse;
+    // hidden runners (flag 32, decided by the server) can't be seen by the tagger, unless they share a house
+    const hidden = isTagger() && (p.flags & 32) && p.house !== myHouse;
     p.char.setVisible(!hidden);
   }
 }
@@ -777,8 +881,10 @@ function updateHud() {
   } else {
     const tagger = S.players.get(r.taggerId);
     role.className = 'hud-role';
-    const hiddenNow = me && me.house >= 0 && r.rules.houseHiding;
-    role.innerHTML = hiddenNow ? '🏠 Hiding – the tagger can\'t see you' : `🏃 Runner · avoid <b style="color:${esc(tagger?.color)}">${esc(tagger?.name || 'the tagger')}</b>`;
+    const indoors = me && me.house >= 0 && r.rules.houseHiding;
+    const secs = me && me.hideLeft >= 0 ? Math.ceil(me.hideLeft / 1000) : -1;
+    role.classList.toggle('spotted', !!indoors && secs === 0);
+    role.innerHTML = indoors ? (secs === 0 ? '👀 Hiding time is up – the tagger can see you!' : `🏠 Hidden from the tagger${secs > 0 ? ` · ${secs}s left` : ''}`) : `🏃 Runner · avoid <b style="color:${esc(tagger?.color)}">${esc(tagger?.name || 'the tagger')}</b>`;
   }
   const pulse = $('#hudPulse');
   if (S.phase === 'playing' && r.pulseAt) {
@@ -786,11 +892,16 @@ function updateHud() {
     pulse.textContent = isTagger() ? `📡 Reveal pulse in ${s}s` : `📡 Tagger pulse in ${s}s`;
   } else pulse.textContent = '';
 
+  // the screen edge glows as the tagger closes in
+  const tg = S.players.get(r.taggerId);
+  const close = tg && !isTagger() && S.me && S.phase === 'playing' && now > r.taggerFreeAt ? 1 - Math.min(1, Math.hypot(tg.x - S.me.x, tg.z - S.me.z) / 15) : 0;
+  $('#danger').style.opacity = (close * (0.75 + 0.25 * Math.sin(now / (190 - close * 90)))).toFixed(2);
+
   // abilities
   if (S.me) {
     const dashLeft = Math.max(0, S.me.dashReadyAt - now);
-    const frac = S.round.rules.dashCooldown ? dashLeft / (S.round.rules.dashCooldown * 1000) : 0;
-    $('#abDash .ab-cd').style.transform = `scaleY(${isTagger() ? 1 : frac})`;
+    const frac = dashLeft / (ability(r.rules, isTagger()).cooldown * 1000);
+    $('#abDash .ab-cd').style.transform = `scaleY(${Math.min(1, frac)})`;
     $('#abDash .ab-key').textContent = isTouch ? 'dash' : 'Shift';
     $('#abBlink .ab-key').textContent = isTouch ? 'blink' : 'F';
     const blink = me ? me.blink : 0;
@@ -860,8 +971,11 @@ const timer = new THREE.Timer();
 function frame(ts) {
   requestAnimationFrame(frame);
   timer.update(ts);
-  const dt = Math.min(0.1, timer.getDelta());
+  const real = timer.getDelta();
+  const dt = Math.min(0.1, real);
   const t = timer.getElapsed();
+  uTime.value = t;
+  quality.frame(real);
   input.update(dt);
   if (S.screen === 'game' && S.round) {
     updateLocal(dt);
@@ -877,10 +991,13 @@ function frame(ts) {
   S.dyingItems = S.dyingItems.filter((it) => { const alive = it.update(dt, t, camera.position); if (!alive) it.dispose(); return alive; });
   const me = S.players.get(S.myId);
   effects.update(dt, t, me ? new THREE.Vector3(me.x, me.y, me.z) : camTarget);
+  sky.position.copy(camera.position);
+  for (const list of [S.players.values(), S.npcs]) for (const p of list) p.char.setDetail(camera.position.distanceTo(p.char.group.position));
   if (S.world) {
     const insideId = S.screen === 'game' && S.me ? houseAt(S.map, S.me.x, S.me.z) : -1;
     updateHouseFading(S.world.houses, insideId, camera.position, camTarget, dt);
   }
+  if (shadowEvery > 1) renderer.shadowMap.needsUpdate = frameNo++ % shadowEvery === 0;
   if (tiltShift) composer.render(); else renderer.render(scene, camera);
   preview.render(dt, t);
 }
@@ -911,7 +1028,7 @@ addEventListener('keydown', (e) => {
 for (const b of document.querySelectorAll('#hud .hud-btns button')) b.addEventListener('click', () => b.blur());
 
 // ====================================================================== boot
-if (new URLSearchParams(location.search).has('debug')) window.__wc = { S, input, effects, camera };
+if (new URLSearchParams(location.search).has('debug')) window.__wc = { S, input, effects, camera, renderer, scene, sun, quality, Character };
 input.bindTouchControls($('#stick'), $('#tDash'), $('#tBlink'));
 (async () => {
   try { await Promise.race([document.fonts.load('600 40px Fredoka'), new Promise((r) => setTimeout(r, 1500))]); } catch { /* ignore */ }
