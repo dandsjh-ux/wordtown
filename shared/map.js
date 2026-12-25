@@ -2,7 +2,7 @@
 // This module is imported by BOTH the Node server and the browser client so
 // that both sides agree on where walls, houses and obstacles are.
 
-export const MAP_SIZES = { small: 3, medium: 4, large: 5 };
+export const MAP_SIZES = { tiny: 2, small: 3, medium: 4, large: 5 };
 export const BLOCK = 26;        // size of a city block (incl. sidewalk)
 export const ROAD = 9;          // road width
 export const SIDEWALK = 2;      // sidewalk ring width inside a block

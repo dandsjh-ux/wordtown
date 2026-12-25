@@ -56,11 +56,11 @@
     <details class="card howto">
       <summary>How to play</summary>
       <div class="howto-grid">
-        <div><b>🎯 Collect words</b><p>Each round has a category like <i>Action Verbs</i> or <i>Sports</i>. Run into words that fit it for points. Watch out for distractors – they cost points!</p></div>
-        <div><b>🏃 Tag!</b><p>One player is the <b>tagger</b> (red hat) and runs faster. Runners lose points when tagged and respawn elsewhere. The tagger switches every round.</p></div>
-        <div><b>🏠 Hide</b><p>Runners can duck into houses to hide from the tagger – but every few seconds the tagger gets a <b>reveal pulse</b> with arrows pointing to every runner.</p></div>
-        <div><b>⚡🛡️✨ Power-ups</b><p>Speed boost, shield (blocks one tag) and blink (teleport forward). Runners can also <b>dash</b>.</p></div>
-        <div><b>⌨️ Keyboard</b><p><kbd>WASD</kbd>/<kbd>Arrows</kbd> move · <kbd>Shift</kbd>/<kbd>Space</kbd> dash · <kbd>F</kbd> blink (teleport)</p></div>
+        <div><b>🎯 Collect words</b><p>Each round has a category like <i>Action Verbs</i> or <i>Sports</i>. Run into words that fit it for points. Watch out for distractors – they cost points! Every third correct word in a row earns a bonus.</p></div>
+        <div><b>🏃 Tag!</b><p>One player is the <b>tagger</b> (red hat) and runs faster, and can <b>pounce</b>. The tagger only gets part of the points for words, so go chasing! Runners lose points when tagged and respawn elsewhere. The tagger switches every round.</p></div>
+        <div><b>🏠 Hide</b><p>Runners can duck into houses to hide from the tagger, but only for a few seconds at a time. And every few seconds the tagger gets a <b>reveal pulse</b> with arrows pointing to every runner.</p></div>
+        <div><b>⚡🛡️✨ Power-ups</b><p>Speed boost, shield (blocks one tag) and blink (teleport forward – runners go twice as far as the tagger). Runners can also <b>dash</b>.</p></div>
+        <div><b>⌨️ Keyboard</b><p><kbd>WASD</kbd>/<kbd>Arrows</kbd> move · <kbd>Shift</kbd>/<kbd>Space</kbd> dash or pounce · <kbd>F</kbd> blink (teleport)</p></div>
         <div><b>🎥 Camera</b><p>Drag with the mouse (left or right button) to look around · scroll to zoom · <kbd>Q</kbd>/<kbd>E</kbd> rotate · <kbd>Z</kbd>/<kbd>X</kbd> zoom · <kbd>T</kbd>/<kbd>G</kbd> tilt · <kbd>C</kbd> change view · <kbd>V</kbd> camera behind you. Or use the 🎥 buttons on screen.</p></div>
         <div><b>📱 Tablets</b><p>Joystick to move, drag the right side of the screen to look around, pinch to zoom, and tap the dash / blink buttons.</p></div>
       </div>
@@ -85,7 +85,23 @@
       </div>
       <div class="card settings">
         <h2>Game settings <span id="settingsWho" class="pill"></span></h2>
-        <form id="settingsForm" autocomplete="off"></form>
+        <div class="rec-bar">
+          <button id="recBtn" type="button" class="btn primary">⭐ Use recommended settings</button>
+          <p id="recNote" class="muted"></p>
+        </div>
+        <section id="catPanel" class="cat-panel">
+          <h3>Categories <span id="catCount" class="pill"></span></h3>
+          <p class="muted">Tap to switch on or off. Each round uses one of the categories that are switched on.</p>
+          <div id="catBuiltIn" class="cat-chips"></div>
+          <div class="cat-tools"><button id="catAll" type="button" class="btn small">All on</button><button id="catNone" type="button" class="btn small">All off</button></div>
+          <ul id="catCustom" class="cat-custom"></ul>
+          <button id="catAdd" type="button" class="btn"></button>
+          <p id="catProblem" class="cat-problem" role="status"></p>
+        </section>
+        <details id="advanced" class="advanced">
+          <summary>Fine-tune the rules</summary>
+          <form id="settingsForm" autocomplete="off"></form>
+        </details>
       </div>
     </div>
   </section>
@@ -122,9 +138,10 @@
       <button class="icon-btn" id="camView" title="Change view (C)">👁️</button>
       <button class="icon-btn" id="camReset" title="Camera behind me (V)">🎯</button>
     </div>
-    <div class="keys-hint" id="keysHint"><b>WASD</b> move · <b>Shift</b> dash · <b>F</b> blink · <b>drag mouse</b> / <b>Q E</b> turn camera · <b>scroll</b> / <b>Z X</b> zoom · <b>C</b> view · <b>H</b> hide help</div>
+    <div class="keys-hint" id="keysHint"><b>WASD</b> move · <b>Shift</b> dash / pounce · <b>F</b> blink · <b>drag mouse</b> / <b>Q E</b> turn camera · <b>scroll</b> / <b>Z X</b> zoom · <b>C</b> view · <b>H</b> hide help</div>
     <div class="hud-btns">
       <button id="muteBtn" class="icon-btn" title="Sound on/off">🔊</button>
+      <button id="qualityBtn" class="icon-btn" title="Graphics quality: auto / high / medium / low">⚙️</button>
       <button id="gfxBtn" class="icon-btn" title="Toggle tilt-shift blur effect (faster when off)">🌫️</button>
       <button id="quitBtn" class="icon-btn" title="Leave game">🚪</button>
     </div>
@@ -133,6 +150,7 @@
       <button id="tDash" class="tbtn dash">💨<small>dash</small></button>
       <button id="tBlink" class="tbtn blink">✨<small>blink</small></button>
     </div>
+    <div class="danger" id="danger"></div>
     <div class="pulse-flash" id="pulseFlash"></div>
   </section>
 

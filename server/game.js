@@ -2,8 +2,8 @@
 import {
   generateMap, stratifiedCells, randomPointInCell, randomFreePoint, houseAt, isFree,
 } from '../shared/map.js';
-import { sanitizeSettings, parseCustomWords, PHYS } from '../shared/settings.js';
-import { CATEGORIES, CATEGORY_NAMES, getCategory, distractorPool } from './words.js';
+import { sanitizeSettings, parseCustomWords, categoryProblem, ability, PHYS } from '../shared/settings.js';
+import { CATEGORIES, CATEGORY_NAMES, distractorPool } from './words.js';
 
 const TICK_MS = 50;
 const COUNTDOWN_MS = 3500;
@@ -76,7 +76,6 @@ export class Game {
       totalRounds: this.totalRounds,
       joinable: this.canJoin(),
       colors: [...this.players.values()].map((p) => p.color),
-      categoryMode: this.settings.categoryMode,
     };
   }
 
@@ -133,6 +132,7 @@ export class Game {
       score: 0, roundScore: 0,
       x: 0, z: 0, ry: 0, moving: false, house: -1, tpSeq: 0,
       speedUntil: 0, shieldUntil: 0, blink: 0, dashUntil: 0, dashReadyAt: 0, invulnUntil: 0,
+      hideUsed: 0, streak: 0,
       words: [], stats: newStats(), total: newStats(), lastMoveAt: Date.now(),
     };
     this.players.set(p.id, p);
@@ -195,9 +195,8 @@ export class Game {
     if (byId !== this.hostId) return { ok: false, error: 'Only the host can start the game.' };
     if (this.phase !== 'lobby') return { ok: false, error: 'The game has already started.' };
     if (this.players.size < 2) return { ok: false, error: 'You need at least 2 players to start.' };
-    if (this.settings.categoryMode === 'custom' && parseCustomWords(this.settings.customWords).length < 5) {
-      return { ok: false, error: 'Add at least 5 custom words (or pick a built-in category).' };
-    }
+    const problem = categoryProblem(this.settings, CATEGORY_NAMES);
+    if (problem) return { ok: false, error: problem };
     this.mapSeed = Math.floor(Math.random() * 1e9);
     this.map = generateMap(this.settings.mapSize, this.mapSeed);
     for (const p of this.players.values()) { p.score = 0; p.total = newStats(); }
@@ -221,17 +220,45 @@ export class Game {
     this.emitLobby();
   }
 
-  chooseCategory() {
+  // Every category the host has switched on: built-in ones plus their own
+  activeCategories() {
     const s = this.settings;
-    if (s.categoryMode === 'custom') {
-      return { name: s.customName.trim() || 'Custom Words', emoji: '📝', hint: 'Your teacher\'s custom word list', words: parseCustomWords(s.customWords), custom: true };
+    return [
+      ...CATEGORIES.filter((c) => !s.disabledCategories.includes(c.name)).map((c) => ({ ...c, key: c.name })),
+      ...s.customCategories.filter((c) => c.on).map((c, i) => ({
+        key: `custom:${i}`, name: c.name.trim(), emoji: '📝', hint: 'A category made by your host',
+        words: parseCustomWords(c.words), decoys: parseCustomWords(c.decoys), custom: true,
+      })),
+    ];
+  }
+
+  chooseCategory() {
+    const all = this.activeCategories();
+    let options = all.filter((c) => !this.usedCategories.has(c.key));
+    if (!options.length) {
+      // every category has been played: start again, but never the same one twice in a row
+      options = all.length > 1 ? all.filter((c) => c.key !== this.lastCategory) : all;
+      this.usedCategories.clear();
     }
-    if (s.categoryMode === 'fixed') return getCategory(s.category) || CATEGORIES[0];
-    let options = CATEGORIES.filter((c) => !this.usedCategories.has(c.name));
-    if (!options.length) { this.usedCategories.clear(); options = CATEGORIES; }
     const c = options[Math.floor(Math.random() * options.length)];
-    this.usedCategories.add(c.name);
+    this.usedCategories.add(c.key);
+    this.lastCategory = c.key;
     return c;
+  }
+
+  // Words that do NOT fit the category. The host's own decoys win; otherwise words come from the
+  // other active categories, topped up with built-in ones when there aren't many.
+  decoyWords(category) {
+    const fits = new Set(category.words.map((w) => w.toLowerCase()));
+    const ok = (w) => !fits.has(w.toLowerCase());
+    const own = (category.decoys || []).filter(ok);
+    if (own.length >= 5) return own;
+    const name = category.name.toLowerCase();
+    const others = this.activeCategories().filter((c) => c.name.toLowerCase() !== name);
+    const pool = [...own, ...others.flatMap((c) => c.words).filter(ok)];
+    if (pool.length >= 30) return pool;
+    const builtIn = CATEGORY_NAMES.find((n) => n.toLowerCase() === name) || null;
+    return [...new Set([...pool, ...distractorPool(builtIn, category.words)])];
   }
 
   startRound() {
@@ -248,7 +275,7 @@ export class Game {
     const cellSize = { low: 15, normal: 12, high: 9.5 }[s.wordDensity] || 12;
     const cells = shuffle(stratifiedCells(map, cellSize));
     const correctBag = new Bag(category.words);
-    const wrongBag = new Bag(distractorPool(category.custom ? null : category.name, category.words));
+    const wrongBag = new Bag(this.decoyWords(category));
     const nCorrect = Math.round(cells.length * (1 - s.distractorPct / 100));
     const words = new Map();
     const onMap = new Set();
@@ -301,6 +328,7 @@ export class Game {
       p.words = [];
       p.stats = newStats();
       p.speedUntil = 0; p.shieldUntil = 0; p.blink = 0; p.dashUntil = 0; p.dashReadyAt = 0; p.invulnUntil = 0;
+      p.hideUsed = 0; p.streak = 0;
       p.tpSeq++;
       if (p === tagger) { p.x = tx; p.z = tz; } else {
         const [x, z] = this.farSpawn(placed);
@@ -338,8 +366,9 @@ export class Game {
       }),
       you: { id: p.id, x: p.x, z: p.z, ry: p.ry, tpSeq: p.tpSeq },
       rules: {
-        taggerSpeed: s.taggerSpeed, dashCooldown: s.dashCooldown, pulseInterval: s.pulseInterval,
+        taggerSpeed: s.taggerSpeed, dashCooldown: s.dashCooldown, pounceCooldown: s.pounceCooldown, pulseInterval: s.pulseInterval,
         pulseDuration: s.pulseDuration, houseHiding: s.houseHiding, powerupSeconds: s.powerupSeconds,
+        hideLimit: s.hideLimit, runnerBlink: s.runnerBlink, taggerBlink: s.taggerBlink, streakBonus: s.streakBonus,
         ptsCorrect: s.ptsCorrect, ptsWrong: s.ptsWrong, ptsTagged: s.ptsTagged, ptsTag: s.ptsTag,
       },
     };
@@ -352,12 +381,14 @@ export class Game {
       const t = this.players.get(this.round.taggerId);
       if (t) pts.push([t.x, t.z]);
     }
-    let best = null, bestD = -1;
-    for (let i = 0; i < 14; i++) {
+    // far enough to be safe, close enough that the tagger isn't left with an empty street
+    const ideal = Math.min(42, map.extent * 0.4);
+    let best = null, bestD = -Infinity;
+    for (let i = 0; i < 24; i++) {
       const [x, z] = randomFreePoint(map, Math.random, { outdoors: true });
       let d = Infinity;
       for (const [ax, az] of pts) d = Math.min(d, (x - ax) ** 2 + (z - az) ** 2);
-      if (!pts.length) d = Math.random();
+      d = pts.length ? -Math.abs(Math.sqrt(d) - ideal) : Math.random();
       if (d > bestD) { bestD = d; best = [x, z]; }
     }
     return best;
@@ -455,10 +486,10 @@ export class Game {
     const p = this.players.get(id);
     const now = Date.now();
     if (!p || !this.round || this.phase !== 'playing') return;
-    if (p.id === this.round.taggerId) return;
-    if (now < p.dashReadyAt - 300) return;
-    p.dashUntil = now + PHYS.dashTime * 1000 + 150;
-    p.dashReadyAt = now + this.settings.dashCooldown * 1000;
+    if (this.isFrozen(p, now) || now < p.dashReadyAt - 300) return;
+    const a = ability(this.settings, p.id === this.round.taggerId);
+    p.dashUntil = now + a.time * 1000 + 150;
+    p.dashReadyAt = now + a.cooldown * 1000;
     this.io.to(this.room).emit('fx', { type: 'dash', id });
   }
 
@@ -466,10 +497,11 @@ export class Game {
     const p = this.players.get(id);
     const now = Date.now();
     if (!p || !this.round || !d) return;
+    const reach = ability(this.settings, id === this.round.taggerId).blink;
     const x = Number(d.x), z = Number(d.z);
     const ok = this.phase === 'playing' && !this.isFrozen(p, now) && p.blink > 0 && d.s === p.tpSeq
       && Number.isFinite(x) && Number.isFinite(z)
-      && (x - p.x) ** 2 + (z - p.z) ** 2 <= (PHYS.blinkDist + 2.5) ** 2
+      && (x - p.x) ** 2 + (z - p.z) ** 2 <= (reach + 2) ** 2
       && isFree(this.map, x, z, 0.45);
     if (!ok) {
       p.socket.emit('tp', this.teleport(p, p.x, p.z));
@@ -504,6 +536,7 @@ export class Game {
     }
     if (this.phase !== 'countdown' && this.phase !== 'playing') return;
     const ps = [];
+    const limit = s.hideLimit * 1000;
     for (const p of this.players.values()) {
       let flags = 0;
       if (p.moving) flags |= 1;
@@ -511,8 +544,15 @@ export class Game {
       if (now < p.shieldUntil) flags |= 4;
       if (now < p.speedUntil) flags |= 8;
       if (now < p.invulnUntil) flags |= 16;
+      // hiding places wear out while you use them and recover while you are outside
+      let hideLeft = -1; // -1 = no limit
+      if (s.houseHiding && p.id !== r.taggerId) {
+        if (this.phase === 'playing') p.hideUsed = Math.max(0, Math.min(limit, p.hideUsed + (p.house >= 0 ? TICK_MS : -TICK_MS)));
+        if (limit) hideLeft = limit - p.hideUsed;
+        if (p.house >= 0 && hideLeft !== 0) flags |= 32;
+      }
       ps.push([p.id, r2(p.x), r2(p.z), r2(p.ry), flags, p.house, p.blink,
-        Math.max(0, p.dashReadyAt - now), Math.max(0, p.speedUntil - now), Math.max(0, p.shieldUntil - now)]);
+        Math.max(0, p.dashReadyAt - now), Math.max(0, p.speedUntil - now), Math.max(0, p.shieldUntil - now), hideLeft]);
     }
     this.io.to(this.room).emit('t', {
       p: ps,
@@ -561,11 +601,14 @@ export class Game {
         if ((w.x - p.x) ** 2 + (w.z - p.z) ** 2 > pr2) continue;
         w.active = false;
         w.respawnAt = now + s.wordRespawn * 1000;
-        const pts = w.correct ? s.ptsCorrect : -s.ptsWrong;
+        const isTagger = p.id === r.taggerId;
+        p.streak = w.correct ? p.streak + 1 : 0;
+        const bonus = w.correct && !isTagger && p.streak % 3 === 0 ? s.streakBonus : 0;
+        const pts = w.correct ? Math.round(s.ptsCorrect * (isTagger ? s.taggerWordPct / 100 : 1)) + bonus : -s.ptsWrong;
         p.score += pts; p.roundScore += pts;
         p.words.push({ t: w.text, c: w.correct });
         if (w.correct) { p.stats.correct++; p.total.correct++; } else { p.stats.wrong++; p.total.wrong++; }
-        this.io.to(this.room).emit('wordTaken', { id: w.id, by: p.id, text: w.text, correct: w.correct, pts });
+        this.io.to(this.room).emit('wordTaken', { id: w.id, by: p.id, text: w.text, correct: w.correct, pts, bonus });
         scoresChanged = true;
       }
       for (const u of r.powerups.values()) {
@@ -577,7 +620,7 @@ export class Game {
         u.active = false;
         u.respawnAt = now + 10000;
         const dur = s.powerupSeconds * 1000;
-        if (u.type === 'speed') p.speedUntil = Math.max(now, p.speedUntil) + dur;
+        if (u.type === 'speed') p.speedUntil = Math.min(Math.max(now, p.speedUntil) + dur, now + dur * 2);
         if (u.type === 'shield') p.shieldUntil = now + dur;
         if (u.type === 'blink') p.blink++;
         this.io.to(this.room).emit('powerupTaken', { id: u.id, by: p.id, type: u.type });
@@ -590,7 +633,7 @@ export class Game {
     const r = this.round;
     const s = this.settings;
     const tagger = this.players.get(r.taggerId);
-    if (!tagger || now < r.taggerFreeAt) return;
+    if (!tagger || now < r.taggerFreeAt || now < (r.tagReadyAt || 0)) return;
     const tr2 = PHYS.tagRadius ** 2;
     for (const p of this.players.values()) {
       if (p === tagger || now < p.invulnUntil) continue;
@@ -616,6 +659,8 @@ export class Game {
         penalty: s.ptsTagged, bonus: s.ptsTag,
       });
       this.emitScores();
+      r.tagReadyAt = now + PHYS.tagPause * 1000; // no double tags on a bunched-up group
+      return;
     }
   }
 

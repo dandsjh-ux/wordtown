@@ -1,5 +1,5 @@
 // Word Chase - DOM user interface helpers (menus, waiting room, results)
-import { SETTINGS_SCHEMA } from '/shared/settings.js';
+import { SETTINGS_SCHEMA, isRecommended } from '/shared/settings.js';
 
 export const $ = (sel) => document.querySelector(sel);
 export const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -75,10 +75,11 @@ export function renderGameList(games, onJoin) {
 }
 
 // ---------------------------------------------------------------- settings form
-export function buildSettingsForm(form, categories, onChange) {
+export function buildSettingsForm(form, onChange) {
   form.innerHTML = '';
   const groups = new Map();
   for (const f of SETTINGS_SCHEMA) {
+    if (!f.label) continue; // categories have their own panel
     if (!groups.has(f.group)) {
       const fs = document.createElement('fieldset');
       fs.innerHTML = `<legend>${esc(f.group)}</legend>`;
@@ -86,7 +87,7 @@ export function buildSettingsForm(form, categories, onChange) {
       groups.set(f.group, fs);
     }
     const row = document.createElement('div');
-    row.className = `set-row${f.type === 'textarea' ? ' wide' : ''}`;
+    row.className = 'set-row';
     row.dataset.key = f.key;
     const id = `set-${f.key}`;
     let control = '';
@@ -100,25 +101,16 @@ export function buildSettingsForm(form, categories, onChange) {
       case 'select':
         control = `<select id="${id}" name="${f.key}">${f.options.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join('')}</select>`;
         break;
-      case 'category':
-        control = `<select id="${id}" name="${f.key}">${categories.map((c) => `<option value="${esc(c.name)}">${esc(c.emoji)} ${esc(c.name)}</option>`).join('')}</select>`;
-        break;
-      case 'text':
-        control = `<input type="text" id="${id}" name="${f.key}" maxlength="${f.maxLength}">`;
-        break;
-      case 'textarea':
-        control = `<textarea id="${id}" name="${f.key}" maxlength="${f.maxLength}" placeholder="e.g. because, necessary, separate, believe, ..."></textarea>`;
-        break;
     }
     row.innerHTML = `<label for="${id}">${esc(f.label)}</label>${control}${f.hint ? `<div class="hint">${esc(f.hint)}</div>` : ''}`;
     groups.get(f.group).appendChild(row);
   }
-  form.addEventListener('input', (e) => {
+  form.oninput = (e) => {
     const out = e.target.parentElement.querySelector('output');
     if (out) out.textContent = e.target.value;
     applyShowIf(form, readSettingsForm(form));
     onChange(readSettingsForm(form));
-  });
+  };
 }
 
 export function readSettingsForm(form) {
@@ -181,7 +173,14 @@ export function renderWaiting(game, myId) {
   if (game.players.length < 2) msg.textContent = 'Waiting for at least one more player to join…';
   else if (isHost) msg.textContent = `Ready! ${game.players.length * game.settings.taggerTurns} rounds – everyone gets a turn as the tagger.`;
   else msg.textContent = 'Waiting for the host to start the game…';
-  $('#settingsWho').textContent = isHost ? 'you are the host – tweak away!' : 'only the host can change these';
+  $('#settingsWho').textContent = isHost ? 'you are the host' : 'only the host can change these';
+  const n = Math.max(2, game.players.length), rec = isRecommended(game.settings, n);
+  $('#recBtn').classList.toggle('hidden', !isHost);
+  $('#recBtn').disabled = rec;
+  $('#recBtn').textContent = rec ? '✓ Using recommended settings' : '⭐ Use recommended settings';
+  $('#recNote').textContent = isHost
+    ? (rec ? `Tuned for ${n} players. If more people join, press it again.` : `One tap sets map size, round length and a fair chase for ${n} players. Your categories stay as they are.`)
+    : 'The host picks the categories and rules.';
 }
 
 // ---------------------------------------------------------------- results
